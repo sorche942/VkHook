@@ -44,9 +44,10 @@ if is_variable('opendlss_nr_extra_shaders')
 endif
 
 opendlss_nr_ptx_sources = files(
-    'ptx/block32_e4m3.py', 'ptx/ffn_e4m3.py', 'ptx/gemm2_e4m3.py', 'ptx/gemmt_e4m3.py',
+    'ptx/block32_e4m3.py', 'ptx/ffn_e4m3.py', 'ptx/gemm2_e4m3.py', 'ptx/gemm_pool_e4m3.py', 'ptx/gemmf_e4m3.py', 'ptx/gemmt_e4m3.py',
     'ptx/gemmv_e4m3.py', 'ptx/global_attention_e4m3.py', 'ptx/global_attention_stream_e4m3.py',
-    'ptx/mlp_e4m3.py', 'ptx/ptxgen.py', 'ptx/qkv_e4m3.py', 'ptx/reduce_e4m3.py', 'ptx/swin.py',
+    'ptx/mlp_e4m3.py', 'ptx/ops_e4m3.py', 'ptx/ptxgen.py', 'ptx/qkv_e4m3.py', 'ptx/reduce_e4m3.py', 'ptx/swin.py',
+    'ptx/vit_qkv_norm_e4m3.py',
 )
 opendlss_nr_ptx_builder = files('build_ptx.py')
 opendlss_nr_ptx_names = run_command(opendlss_nr_python, opendlss_nr_ptx_builder, '--list', check : true).stdout().strip().split('\n')

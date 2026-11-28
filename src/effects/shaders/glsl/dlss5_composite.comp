@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "dlss5_features.glsl"
 #include "dlss5_common.glsl"
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = 32, local_size_y = 4) in;
 layout(std430, binding = 0) readonly buffer Source { uint pixels[]; };
 layout(std430, binding = 2) readonly buffer Head { vec4 head[]; };
 layout(std430, binding = 4) readonly buffer Reprojection {
@@ -28,9 +28,10 @@ void main() {
     // The network's own input for this pixel, recomputed rather than read back
     // from its sixteen-channel feature buffer.
     vec3 centred = dlss5Centred(proxy.rgb);
+    vec4 h = head[padded];
     vec3 neural;
     for (uint c = 0u; c < 3u; ++c) {
-        float inner = fma(head[padded][c], 0.03125, centred[c]);
+        float inner = fma(h[c], 0.03125, centred[c]);
         neural[c] = clamp(inner * 8.0 + 0.5, 0.0, 1.0);
     }
     bool frameAccepted = false;
@@ -40,7 +41,7 @@ void main() {
         frameAccepted = dlss5FrameAccepted(reprojection.accepted, reprojection.candidates);
         if (frameAccepted) {
             previous = reprojection.samples[pixel];
-            float headW = head[padded].w;
+            float headW = h.w;
             if (dlss5SampleAccepted(previous) && !isnan(headW) && !isinf(headW)) {
                 // OpenDLSS-NR's sigmoid, gated by measured reprojection confidence.
                 weight = 1.0 / (1.0 + exp2(headW * uintBitsToFloat(0xbfb8aa3bu)));

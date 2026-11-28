@@ -266,10 +266,10 @@ int main(int argc, char** argv)
             VkDevice device;
             ~Drain() { vkDeviceWaitIdle(device); }
         } drain{runtime.device};
-        auto dispatch = [&](const vk::Pipeline& p, VkDescriptorSet set) {
+        auto dispatch = [&](const vk::Pipeline& p, VkDescriptorSet set, uint32_t gx = 8, uint32_t gy = 8) {
             vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
             vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, context.pipelineLayout(), 0, 1, &set, 0, nullptr);
-            vkCmdDispatch(commands, (width + 7) / 8, (height + 7) / 8, 1);
+            vkCmdDispatch(commands, (width + gx - 1) / gx, (height + gy - 1) / gy, 1);
             context.transferBarrier(commands);
         };
         auto frame = [&]() {
@@ -322,8 +322,8 @@ int main(int argc, char** argv)
                 context.transferBarrier(commands);
                 dispatch(reprojectPipeline, reprojectSet);
             }
-            dispatch(preprocessPipeline, preprocessSet);
-            dispatch(compositePipeline, compositeSet);
+            dispatch(preprocessPipeline, preprocessSet, 32, 4);
+            dispatch(compositePipeline, compositeSet, 32, 4);
             VkBufferCopy previousCopy{0, 0, pixels * 4};
             vkCmdCopyBuffer(commands, input.buffer, previous.buffer, 1, &previousCopy);
             context.transferBarrier(commands);

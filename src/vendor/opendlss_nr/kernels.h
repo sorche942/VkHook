@@ -52,6 +52,9 @@ struct GemmFp8Args {
   uint32_t chainWaitGroupRows = 64;                                 // the producer's rows per workgroup (its signals cover whole workgroups)
   VkDeviceAddress chainSignal = 0; bool chained = false;
   bool chainSingle = false;   // chainWaitRows / chainSignal are single completion counters (the ViT GEMM route)
+  // Fused 2x2 FP16 box pool -> E4 downsample (replaces F16 rawOutput + downsample2x at encoder stage ends).
+  Activation* pooledOutput = nullptr;
+  uint32_t poolInWidth = 0, poolInHeight = 0, poolOutWidth = 0, poolOutHeight = 0;
 };
 
 struct GemmF16Args {
@@ -113,7 +116,10 @@ class Kernels {
     const vk::Buffer* w1 = nullptr;         // [32][128]
     const vk::Buffer* w2 = nullptr;         // [128][32]
     const vk::Buffer* w1Ptx = nullptr;      // PTX path: W1 with the hidden permutation (mlpHiddenPermutation), tile-major
-    const vk::Buffer* w2Ptx = nullptr;      // PTX path: W2 tile-major [4][32][32]
+    const vk::Buffer* w2Ptx = nullptr;      // PTX path: W2 tile-major [4][32][32], output cols permuted by perm32
+    const vk::Buffer* wqkvPtx = nullptr;    // PTX path: Wqkv [32][96], V cols (64..95) permuted by perm32
+    const vk::Buffer* wprojPtx = nullptr;   // PTX path: Wproj [32][32], output cols permuted by perm32
+    const vk::Buffer* wf16Ptx = nullptr;    // PTX path: pre adapter (cols perm32) or post head (rows perm32)
     const vk::Buffer* wqkv = nullptr;       // [32][96]
     const vk::Buffer* wproj = nullptr;      // [32][32]
     const vk::Buffer* prior = nullptr;      // [64][64] f16
@@ -132,6 +138,7 @@ class Kernels {
   // Whether these arguments take the PTX route (only PTX launches take part in counter chaining): the f16 skip and
   // raw-output variants of the block are GLSL only.
   static bool fusedBlock32IsPtx(const FusedBlock32Args& args);
+  static bool ptxGemmFEnabled();   // high-throughput 32 KB SMEM GEMM PTX route (DLSS5VK_PTX_GEMMF, default on)
   static bool ptxGemmVEnabled();   // the ViT GEMM PTX route (DLSS5VK_PTX_GEMMV, default on; implies ptxGemmEnabled)
   static uint32_t vitGemmTileRows(uint32_t rows);   // 192 or 96
   static uint32_t vitGemmSignals(uint32_t rows, uint32_t N);   // chain signals of a gemmv launch: one per published tile
@@ -232,6 +239,10 @@ class Kernels {
   // Streamed PTX route for any token count (global_attention_stream_e4m3.py): normalize once per (token, head)
   // into the per-head E4 layout, then attention with the key blocks streamed through shared memory.
   bool globalAttentionStreamPtx(uint32_t paddedTokens) const;
+  bool vitQkvNormalizePtxAvailable() const;
+  void vitQkvNormalizePtx(VkCommandBuffer commands, const Activation& input, const vk::Buffer& weights,
+                          const Tensor& tensor, uint32_t scaleByteOffset, Activation& normalized, uint32_t tokens,
+                          uint32_t paddedTokens, uint32_t heads, const Chain* chain);
   void globalNormalizePtx(VkCommandBuffer commands, const Activation& qkv, const Tensor& tensor, uint32_t scaleByteOffset,
                           Activation& normalized, uint32_t tokens, uint32_t paddedTokens, uint32_t heads, const Chain* chain);
   void globalAttentionStream(VkCommandBuffer commands, const Activation& normalized, Activation& attended, uint32_t tokens,

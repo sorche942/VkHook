@@ -54,6 +54,9 @@ class Model {
                                       uint32_t batchK, const std::vector<uint32_t>& columnSource, const std::string& tag);
   // Plain [K][Npadded] f16 matrix (the pre adapter and the post head).
   const vk::Buffer& f16Matrix(const Tensor& tensor, uint32_t byteOffset, uint32_t K, uint32_t N, uint32_t& paddedN);
+  const vk::Buffer& f16MatrixPermuted(const Tensor& tensor, uint32_t byteOffset, uint32_t K, uint32_t N, uint32_t& paddedN,
+                                      const std::vector<uint32_t>* rowSource, const std::vector<uint32_t>* colSource,
+                                      const std::string& tag);
   // Learned 64x64 attention prior per head as f16 [heads][64 query][64 physical key].
   const vk::Buffer& relativeBias(const Tensor& tensor, uint32_t relativeByteOffset, uint32_t heads);
 

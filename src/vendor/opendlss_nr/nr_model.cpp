@@ -203,16 +203,26 @@ const vk::Buffer& Model::fp8MatrixPermuted(const Tensor& tensor, uint32_t byteOf
 
 const vk::Buffer& Model::f16Matrix(const Tensor& tensor, uint32_t byteOffset, uint32_t K, uint32_t N,
                                    uint32_t& paddedN) {
+  return f16MatrixPermuted(tensor, byteOffset, K, N, paddedN, nullptr, nullptr, "");
+}
+
+const vk::Buffer& Model::f16MatrixPermuted(const Tensor& tensor, uint32_t byteOffset, uint32_t K, uint32_t N,
+                                           uint32_t& paddedN, const std::vector<uint32_t>* rowSource,
+                                           const std::vector<uint32_t>* colSource, const std::string& tag) {
   paddedN = (N + 15) & ~15u;
-  std::string key = tensor.name + "/f16/" + std::to_string(byteOffset) + "/" + std::to_string(K) + "x" +
-                    std::to_string(N);
+  std::string key = tensor.name + "/f16" + (tag.empty() ? "" : "/" + tag) + "/" + std::to_string(byteOffset) + "/" +
+                    std::to_string(K) + "x" + std::to_string(N);
   auto it = matrices_.find(key);
   if (it != matrices_.end()) return it->second;
   if (K % 16) throw std::runtime_error("f16 matrix K must be a multiple of 16");
+  if (rowSource && rowSource->size() != K) throw std::runtime_error("f16 row permutation mismatch: " + key);
+  if (colSource && colSource->size() != N) throw std::runtime_error("f16 col permutation mismatch: " + key);
   std::vector<uint16_t> plain((size_t)K * paddedN, 0);
   for (uint32_t k = 0; k < K; ++k) {
+    const uint32_t srcK = rowSource ? (*rowSource)[k] : k;
     for (uint32_t n = 0; n < N; ++n) {
-      uint32_t halfIndex = (byteOffset >> 1) + packedF16WeightIndex(k, n, N);
+      const uint32_t srcN = colSource ? (*colSource)[n] : n;
+      uint32_t halfIndex = (byteOffset >> 1) + packedF16WeightIndex(srcK, srcN, N);
       const uint8_t* p = tensor.bytes + halfIndex * 2;
       if (halfIndex * 2 + 1 >= tensor.byteLength) throw std::runtime_error("f16 matrix exceeds tensor " + key);
       plain[(size_t)k * paddedN + n] = (uint16_t)(p[0] | (p[1] << 8));

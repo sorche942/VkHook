@@ -99,15 +99,6 @@ namespace VkHook
             context.destroyBuffer(packedOutput);
         }
 
-        void memoryBarrier(VkCommandBuffer commands) const
-        {
-            VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
-            barrier.dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
-            pipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier,
-                            0, nullptr, 0, nullptr);
-        }
-
         void stamp(VkCommandBuffer commands, const Stamps* stamps, Stage stage) const
         {
             if (stamps)
@@ -351,8 +342,8 @@ namespace VkHook
     {
         auto& s = *state;
         // Scratch is shared across frames, but all effect submissions use this
-        // device's single queue. Serialize before any frame overwrites it.
-        s.memoryBarrier(commands);
+        // device's single queue. Serialize compute/transfer before overwriting it.
+        s.context.transferBarrier(commands);
         s.stamp(commands, stamps, kBegin);
         const bool         temporal = s.parameters.temporal;
         const State::Sets& sets     = temporal ? s.moving[imageIndex] : s.still[imageIndex];
@@ -390,7 +381,7 @@ namespace VkHook
         if (copyInput)
         {
             s.copyImageToBuffer(commands, barriers[0].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.packedInput.buffer, 1, &copy);
-            s.memoryBarrier(commands);
+            s.context.transferBarrier(commands);
         }
         s.stamp(commands, stamps, kInputCopy);
         const VkPipelineLayout layout = s.context.pipelineLayout();
@@ -403,34 +394,34 @@ namespace VkHook
             };
             refine(s.search, sets.searchForward);
             refine(s.search, sets.searchBackward);
-            s.memoryBarrier(commands);
+            s.context.computeBarrier(commands);
             refine(s.propagate, sets.propagateForward);
             refine(s.propagateWithOpposite, sets.propagateBackward);
-            s.memoryBarrier(commands);
+            s.context.computeBarrier(commands);
         }
         s.stamp(commands, stamps, kFlowRefine);
         if (temporal)
         {
             s.dispatch.vkCmdFillBuffer(commands, s.reprojection.buffer, 0, 16, 0);
-            s.memoryBarrier(commands);
+            s.context.transferBarrier(commands);
             s.dispatch.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, s.reproject.pipeline);
             s.dispatch.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &sets.reproject, 0, nullptr);
             s.dispatch.vkCmdDispatch(commands, (s.extent.width + 7) / 8, (s.extent.height + 7) / 8, 1);
-            s.memoryBarrier(commands);
+            s.context.computeBarrier(commands);
         }
         s.stamp(commands, stamps, kReproject);
         s.dispatch.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, s.preprocess.pipeline);
         s.dispatch.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &sets.preprocess, 0, nullptr);
-        s.dispatch.vkCmdDispatch(commands, (s.parameters.fullWidth + 7) / 8, (s.parameters.fullHeight + 7) / 8, 1);
-        s.memoryBarrier(commands);
+        s.dispatch.vkCmdDispatch(commands, (s.parameters.fullWidth + 31) / 32, (s.parameters.fullHeight + 3) / 4, 1);
+        s.context.computeBarrier(commands);
         s.stamp(commands, stamps, kFeatures);
         s.executeCommands(commands, 1, &s.network);
-        s.memoryBarrier(commands);
+        s.context.computeBarrier(commands);
         s.stamp(commands, stamps, kNetwork);
         s.dispatch.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, s.composite.pipeline);
         s.dispatch.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &sets.composite, 0, nullptr);
-        s.dispatch.vkCmdDispatch(commands, (s.extent.width + 7) / 8, (s.extent.height + 7) / 8, 1);
-        s.memoryBarrier(commands);
+        s.dispatch.vkCmdDispatch(commands, (s.extent.width + 31) / 32, (s.extent.height + 3) / 4, 1);
+        s.context.transferBarrier(commands);
         s.stamp(commands, stamps, kComposite);
         s.copyBufferToImage(commands, s.packedOutput.buffer, barriers[1].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         if (temporal)

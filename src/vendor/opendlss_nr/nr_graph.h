@@ -134,7 +134,7 @@ class Graph {
                         const FusedLayout& layout, const Tensor& tensor, const Activation* ffnSkipOverride,
                         Activation* rawOutput, Activation* pooledOutput = nullptr, uint32_t pooledWidth = 0,
                         bool deferProjection = false, bool firstInStage = true, bool lastInStage = true,
-                        uint32_t c32WaitScale = 0, bool c32ChainOut = false);
+                        uint32_t c32WaitScale = 0, bool c32ChainOut = false, uint32_t pooledHeight = 0);
   // Deferred projection: the previous block's attended tile, FFN publication and projection weights, consumed by
   // the next block's PTX FFN kernel (which computes the block state on chip).
   struct PendingProjection { const Activation* attended = nullptr; const Activation* ffnQ = nullptr; const vk::Buffer* wproj = nullptr; uint32_t auxAttn = 0; const Tensor* tensor = nullptr; Activation* stateOut = nullptr; int block = 0;
@@ -148,7 +148,8 @@ class Graph {
   void chainBlock32(Kernels::FusedBlock32Args& f, int block, uint32_t waitScale, bool chainOut);
   void encodeSplitBlock(VkCommandBuffer commands, SplitTemporaries& temps, const Activation& state,
                         Activation* output, int block, uint32_t width, uint32_t height, uint32_t phase,
-                        Activation* rawOutput, bool firstInStage = true, bool lastInStage = true);
+                        Activation* rawOutput, bool firstInStage = true, bool lastInStage = true,
+                        Activation* pooledOutput = nullptr, uint32_t pooledWidth = 0, uint32_t pooledHeight = 0);
   void encodeVit(VkCommandBuffer commands, Activation& state, uint32_t tokens);
   void capture(VkCommandBuffer commands, const std::string& name, const Activation& source);
   void recordNetwork(VkCommandBuffer commands, const Activation& inputFeatures);

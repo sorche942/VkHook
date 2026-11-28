@@ -408,7 +408,7 @@ void Graph::encodeFusedBlock(VkCommandBuffer commands, Temporaries& temps, const
                              uint32_t phase, const FusedLayout& layout, const Tensor& tensor,
                              const Activation* ffnSkipOverride, Activation* rawOutput, Activation* pooledOutput,
                              uint32_t pooledWidth, bool deferProjection, bool firstInStage, bool lastInStage,
-                             uint32_t c32WaitScale, bool c32ChainOut) {
+                             uint32_t c32WaitScale, bool c32ChainOut, uint32_t pooledHeight) {
   const uint32_t rows = width * height;
   // Barrier-free chaining of the expert-stage PTX launches (FFN -> attention -> projection / next FFN).
   const bool chain = routes_.chain && (routes_.chainMask & 1) && layout.expertFfn && channels <= 256;
@@ -428,13 +428,23 @@ void Graph::encodeFusedBlock(VkCommandBuffer commands, Temporaries& temps, const
     f.skip16 = ffnSkipOverride;
     f.w1 = &model_.fp8Matrix(tensor, layout.expand, 32, layout.hidden);
     f.w2 = &model_.fp8Matrix(tensor, layout.contractWeights, layout.hidden, 32, true, 0, false);   // [32 n][128 k]
-    if (Kernels::ptxBlock32Enabled()) {
-      static const std::vector<uint32_t> hiddenPerm = Kernels::mlpHiddenPermutation();
-      f.w1Ptx = &model_.fp8MatrixPermuted(tensor, layout.expand, 32, layout.hidden, 32, hiddenPerm, "mlp");
-      f.w2Ptx = &model_.fp8Matrix(tensor, layout.contractWeights, layout.hidden, 32, true, layout.hidden);   // tile-major [4][32][32]
-    }
     f.wqkv = &model_.fp8Matrix(tensor, layout.qkv, 32, 96);
     f.wproj = &model_.fp8Matrix(tensor, layout.projection, 32, 32);
+    if (Kernels::ptxBlock32Enabled()) {
+      static const std::vector<uint32_t> hiddenPerm = Kernels::mlpHiddenPermutation();
+      static const std::vector<uint32_t> perm32 = Kernels::mlpHiddenPermutation(32);
+      static const std::vector<uint32_t> qkvPerm = [] {
+        std::vector<uint32_t> p(96);
+        for (uint32_t i = 0; i < 64; ++i) p[i] = i;
+        auto p32 = Kernels::mlpHiddenPermutation(32);
+        for (uint32_t i = 0; i < 32; ++i) p[64 + i] = 64 + p32[i];
+        return p;
+      }();
+      f.w1Ptx = &model_.fp8MatrixPermuted(tensor, layout.expand, 32, layout.hidden, 32, hiddenPerm, "mlp");
+      f.w2Ptx = &model_.fp8MatrixPermuted(tensor, layout.contractWeights, layout.hidden, 32, layout.hidden, perm32, "b32");
+      f.wqkvPtx = &model_.fp8MatrixPermuted(tensor, layout.qkv, 32, 96, 32, qkvPerm, "b32");
+      f.wprojPtx = &model_.fp8MatrixPermuted(tensor, layout.projection, 32, 32, 32, perm32, "b32");
+    }
     f.prior = &model_.relativeBias(tensor, layout.relative, 1);
     f.tensor = &tensor;
     f.ffnScaleByteOffset = layout.ffnCosSkip;
@@ -448,7 +458,8 @@ void Graph::encodeFusedBlock(VkCommandBuffer commands, Temporaries& temps, const
     kernels_.fusedBlock32(commands, f);
     return;
   }
-  if (pooledOutput) throw std::runtime_error("pooled output needs the fused 32-channel block");
+  if (pooledOutput && !(layout.expertFfn && pooledWidth && pooledHeight))
+    throw std::runtime_error("pooled output needs the fused 32-channel block or expert block with pool dimensions");
   uint32_t ffnRowsPerGroup = 64;   // rows per producer workgroup behind the FFN row-band signals (the qkv wait's group size)
   if (layout.expertFfn) {
     // C/32 expert paths, each C -> 128 -> 32 -> C. MpCubicSiLU after W1 only;
@@ -602,6 +613,11 @@ void Graph::encodeFusedBlock(VkCommandBuffer commands, Temporaries& temps, const
     projection.output = rawOutput; projection.quantize = false; projection.dualOutput = output;
   } else {
     projection.output = output; projection.quantize = true;
+    if (pooledOutput) {
+      projection.pooledOutput = pooledOutput;
+      projection.poolInWidth = width; projection.poolInHeight = height;
+      projection.poolOutWidth = pooledWidth; projection.poolOutHeight = pooledHeight;
+    }
   }
   if (chain) {
     projection.chainWaitRows = kernels_.syncAddress(block, Kernels::kSyncRows);
@@ -616,7 +632,8 @@ void Graph::encodeFusedBlock(VkCommandBuffer commands, Temporaries& temps, const
 // 16-head window attention. Every inter-GEMM boundary is E4M3.
 void Graph::encodeSplitBlock(VkCommandBuffer commands, SplitTemporaries& temps, const Activation& state,
                              Activation* output, int block, uint32_t width, uint32_t height, uint32_t phase,
-                             Activation* rawOutput, bool firstInStage, bool lastInStage) {
+                             Activation* rawOutput, bool firstInStage, bool lastInStage,
+                             Activation* pooledOutput, uint32_t pooledWidth, uint32_t pooledHeight) {
   const uint32_t rows = width * height;
   // Chaining: contract GEMM -> attention -> projection -> next block's layer-0 GEMM without barriers (the branch MLP
   // stays a barrier-separated GLSL dispatch). Bit 4 of the mask is off by default: measured neutral, and leaving it
@@ -649,15 +666,24 @@ void Graph::encodeSplitBlock(VkCommandBuffer commands, SplitTemporaries& temps, 
   if (chain && !firstInStage && (splitChain & 4)) { w1.chainWaitBands = kernels_.syncAddress(block, Kernels::kSyncState); w1.chainWidth = width; w1.chainWaitMul = channels / 64; }
   kernels_.gemmFp8(commands, w1);
   if (options_.fusedBlocks && !options_.captureIntermediates) {
-    const vk::Buffer& w2Weights =
-        model_.fp8Matrix(branchTensor, w2Base, branches * branchChannels, middleChannels, true, branchChannels);
-    // Fused MLP: W3 N-major per branch ([branch][64 n][256 k]).
-    const vk::Buffer& w3Weights =
-        model_.fp8Matrix(branchTensor, w3Base, branches * middleChannels, branchChannels, true, middleChannels, false);
+    static const bool ptxMlp = !getenv("DLSS5VK_NO_PTX_MLP");
     Kernels::MlpArgs mlp;
-    mlp.input = temps.branch; mlp.w1 = &w2Weights; mlp.w2 = &w3Weights; mlp.output = temps.layer0;
+    mlp.input = temps.branch; mlp.output = temps.layer0;
     mlp.rows = rows; mlp.K = branchChannels; mlp.hidden = middleChannels; mlp.nout = branchChannels; mlp.batches = branches;
-    kernels_.gemmMlp(commands, mlp);
+    if (ptxMlp && Kernels::ptxGemmEnabled()) {
+      static const std::vector<uint32_t> hiddenPerm256 = Kernels::mlpHiddenPermutation(middleChannels);
+      mlp.w1 = &model_.fp8MatrixPermuted(branchTensor, w2Base, branches * branchChannels, middleChannels, branchChannels, hiddenPerm256, "mlp");
+      mlp.w2 = &model_.fp8Matrix(branchTensor, w3Base, branches * middleChannels, branchChannels, true, middleChannels);
+      kernels_.mlpPtx(commands, mlp);
+    } else {
+      const vk::Buffer& w2Weights =
+          model_.fp8Matrix(branchTensor, w2Base, branches * branchChannels, middleChannels, true, branchChannels);
+      // Fused MLP: W3 N-major per branch ([branch][64 n][256 k]).
+      const vk::Buffer& w3Weights =
+          model_.fp8Matrix(branchTensor, w3Base, branches * middleChannels, branchChannels, true, middleChannels, false);
+      mlp.w1 = &w2Weights; mlp.w2 = &w3Weights;
+      kernels_.gemmMlp(commands, mlp);
+    }
   } else {
     const vk::Buffer& w2Weights =
         model_.fp8Matrix(branchTensor, w2Base, branches * branchChannels, middleChannels, true, branchChannels);
@@ -714,6 +740,11 @@ void Graph::encodeSplitBlock(VkCommandBuffer commands, SplitTemporaries& temps, 
     proj.output = rawOutput; proj.quantize = false; proj.dualOutput = output;
   } else {
     proj.output = output; proj.quantize = true;
+    if (pooledOutput) {
+      proj.pooledOutput = pooledOutput;
+      proj.poolInWidth = width; proj.poolInHeight = height;
+      proj.poolOutWidth = pooledWidth; proj.poolOutHeight = pooledHeight;
+    }
   }
   if (chain && (splitChain & 2)) {
     proj.chainWaitRows = kernels_.syncAddress(block, Kernels::kSyncRows);
@@ -727,9 +758,11 @@ void Graph::encodeSplitBlock(VkCommandBuffer commands, SplitTemporaries& temps, 
 void Graph::encodeVit(VkCommandBuffer commands, Activation& state, uint32_t tokens) {
   const uint32_t channels = 1024, heads = 32, ffnChannels = 4096;
   const uint32_t padded = geometry_.paddedVitTokens();
+  const bool streamPtx = kernels_.globalAttentionStreamPtx(padded) && options_.fusedBlocks;
+  const bool fusedQkvNorm = streamPtx && !options_.captureIntermediates && kernels_.vitQkvNormalizePtxAvailable();
   Activation* expanded = allocate("ViT FFN 4096", tokens, ffnChannels, Format::E4);
   Activation* ffnResidual = allocate("ViT FFN residual", tokens, channels, Format::E4);
-  Activation* qkv = allocate("ViT QKV", tokens, channels * 3, Format::F16);
+  Activation* qkv = fusedQkvNorm ? nullptr : allocate("ViT QKV", tokens, channels * 3, Format::F16);
   Activation* normalized = allocate("ViT normalized QKV", padded, channels * 3, Format::E4);
   Activation* attended = allocate("ViT attended", tokens, channels, Format::E4);
   // Counter chaining of the ViT GEMMs (gemmv PTX: one signal per published column group; the consumer waits for
@@ -760,42 +793,53 @@ void Graph::encodeVit(VkCommandBuffer commands, Activation& state, uint32_t toke
     c.residual = &state; c.scaleResidual = true; c.auxTensor = &contract; c.auxByteOffset = ffnChannels * channels;
     if (chain) { c.chainWaitRows = vitCounter(block, 0); c.chainWaitExpected = Kernels::vitGemmSignals(tokens, ffnChannels); c.chainSignal = vitCounter(block, 1); c.chained = true; }
     kernels_.gemmFp8(commands, c);
-    const bool streamPtx = kernels_.globalAttentionStreamPtx(padded) && options_.fusedBlocks;
     const bool attnPtx = (streamPtx || (kernels_.globalAttentionPtx(padded, nullptr) && padded <= 256)) && options_.fusedBlocks;
-    GemmFp8Args q;
-    q.chainSingle = true;
-    q.input = ffnResidual; q.rows = tokens; q.K = channels; q.N = channels * 3; q.partition = 512;
-    q.weights = &model_.fp8Matrix(qkvTensor, heads * 4, channels, channels * 3); q.Nmatrix = channels * 3;
-    q.output = qkv; q.quantize = false;
-    if (chain) {
-      q.chainWaitRows = vitCounter(block, 1); q.chainWaitExpected = Kernels::vitGemmSignals(tokens, channels);
-      if (attnPtx) { q.chainSignal = vitCounter(block, 2); q.chained = true; }   // else the GLSL attention follows a barrier
-    }
-    kernels_.gemmFp8(commands, q);
     std::string prefix = "block-" + std::to_string(block) + "/";
-    if (options_.captureIntermediates) capture(commands, prefix + "qkv", *qkv);
-    if (streamPtx) {
-      // any token count: normalize once (per-head E4 layout), then stream the key blocks; both chained
+    if (fusedQkvNorm) {
       Kernels::Chain nc, ac;
       if (chain) {
-        nc.waitRows = vitCounter(block, 2); nc.waitExpected = Kernels::vitGemmSignals(tokens, channels * 3);
+        nc.waitRows = vitCounter(block, 1); nc.waitExpected = Kernels::vitGemmSignals(tokens, channels);
         nc.signal = vitCounter(block, 5); nc.chained = true;
-        ac.waitRows = vitCounter(block, 5); ac.waitExpected = heads * (padded / 64); ac.signal = vitCounter(block, 3); ac.chained = true;
+        ac.waitRows = vitCounter(block, 5); ac.waitExpected = heads * ((padded + 127) / 128); ac.signal = vitCounter(block, 3); ac.chained = true;
       }
-      kernels_.globalNormalizePtx(commands, *qkv, qkvTensor, 0, *normalized, tokens, padded, heads, &nc);
+      kernels_.vitQkvNormalizePtx(commands, *ffnResidual, model_.fp8Matrix(qkvTensor, heads * 4, channels, channels * 3),
+                                  qkvTensor, 0, *normalized, tokens, padded, heads, &nc);
       kernels_.globalAttentionStream(commands, *normalized, *attended, tokens, padded, heads, &ac);
-    } else if (options_.fusedBlocks && padded <= 256) {
-      Kernels::Chain ac;
-      if (chain && attnPtx) { ac.waitRows = vitCounter(block, 2); ac.waitExpected = Kernels::vitGemmSignals(tokens, channels * 3); ac.signal = vitCounter(block, 3); ac.chained = true; }
-      kernels_.globalAttention(commands, *qkv, qkvTensor, 0, *attended, tokens, padded, heads, nullptr, &ac);
-    } else if (options_.fusedBlocks) {
-      // Large ViT sequences (high resolutions): normalize once, then stream the keys in chunks.
-      kernels_.globalNormalize(commands, *qkv, qkvTensor, 0, *normalized, tokens, heads);
-      kernels_.globalAttention(commands, *qkv, qkvTensor, 0, *attended, tokens, padded, heads, normalized);
     } else {
-      kernels_.globalNormalize(commands, *qkv, qkvTensor, 0, *normalized, tokens, heads);
-      if (options_.captureIntermediates) capture(commands, prefix + "normalized", *normalized);
-      kernels_.globalAttend(commands, *normalized, *attended, tokens, padded, heads);
+      GemmFp8Args q;
+      q.chainSingle = true;
+      q.input = ffnResidual; q.rows = tokens; q.K = channels; q.N = channels * 3; q.partition = 512;
+      q.weights = &model_.fp8Matrix(qkvTensor, heads * 4, channels, channels * 3); q.Nmatrix = channels * 3;
+      q.output = qkv; q.quantize = false;
+      if (chain) {
+        q.chainWaitRows = vitCounter(block, 1); q.chainWaitExpected = Kernels::vitGemmSignals(tokens, channels);
+        if (attnPtx) { q.chainSignal = vitCounter(block, 2); q.chained = true; }   // else the GLSL attention follows a barrier
+      }
+      kernels_.gemmFp8(commands, q);
+      if (options_.captureIntermediates) capture(commands, prefix + "qkv", *qkv);
+      if (streamPtx) {
+        // any token count: normalize once (per-head E4 layout), then stream the key blocks; both chained
+        Kernels::Chain nc, ac;
+        if (chain) {
+          nc.waitRows = vitCounter(block, 2); nc.waitExpected = Kernels::vitGemmSignals(tokens, channels * 3);
+          nc.signal = vitCounter(block, 5); nc.chained = true;
+          ac.waitRows = vitCounter(block, 5); ac.waitExpected = heads * (padded / 64); ac.signal = vitCounter(block, 3); ac.chained = true;
+        }
+        kernels_.globalNormalizePtx(commands, *qkv, qkvTensor, 0, *normalized, tokens, padded, heads, &nc);
+        kernels_.globalAttentionStream(commands, *normalized, *attended, tokens, padded, heads, &ac);
+      } else if (options_.fusedBlocks && padded <= 256) {
+        Kernels::Chain ac;
+        if (chain && attnPtx) { ac.waitRows = vitCounter(block, 2); ac.waitExpected = Kernels::vitGemmSignals(tokens, channels * 3); ac.signal = vitCounter(block, 3); ac.chained = true; }
+        kernels_.globalAttention(commands, *qkv, qkvTensor, 0, *attended, tokens, padded, heads, nullptr, &ac);
+      } else if (options_.fusedBlocks) {
+        // Large ViT sequences (high resolutions): normalize once, then stream the keys in chunks.
+        kernels_.globalNormalize(commands, *qkv, qkvTensor, 0, *normalized, tokens, heads);
+        kernels_.globalAttention(commands, *qkv, qkvTensor, 0, *attended, tokens, padded, heads, normalized);
+      } else {
+        kernels_.globalNormalize(commands, *qkv, qkvTensor, 0, *normalized, tokens, heads);
+        if (options_.captureIntermediates) capture(commands, prefix + "normalized", *normalized);
+        kernels_.globalAttend(commands, *normalized, *attended, tokens, padded, heads);
+      }
     }
     if (options_.captureIntermediates) capture(commands, prefix + "attended", *attended);
     GemmFp8Args p;
@@ -804,7 +848,10 @@ void Graph::encodeVit(VkCommandBuffer commands, Activation& state, uint32_t toke
     p.weights = &model_.fp8Matrix(projection, 0, channels, channels); p.Nmatrix = channels;
     p.output = &state; p.quantize = true;
     p.residual = ffnResidual; p.scaleResidual = true; p.auxTensor = &projection; p.auxByteOffset = channels * channels;
-    if (chain && attnPtx) { p.chainWaitRows = vitCounter(block, 3); p.chainWaitExpected = heads * (padded / 64); }
+    if (chain && attnPtx) {
+      p.chainWaitRows = vitCounter(block, 3);
+      p.chainWaitExpected = streamPtx ? heads * ((padded + 127) / 128) : heads * (padded / 64);
+    }
     if (chain && block < layout_.vit.last) { p.chainSignal = vitCounter(block, 4); p.chained = true; }   // the next block's expand waits
     kernels_.gemmFp8(commands, p);
     capture(commands, "block-" + std::to_string(block), state);
@@ -853,13 +900,25 @@ void Graph::recordNetwork(VkCommandBuffer commands, const Activation& inputFeatu
     f.features = &inputFeatures; f.adapterWeights = &adapterWeights;
     f.w1 = &model_.fp8Matrix(preTensor, preLayout.expand, 32, preLayout.hidden);
     f.w2 = &model_.fp8Matrix(preTensor, preLayout.contractWeights, preLayout.hidden, 32, true, 0, false);
-    if (Kernels::ptxBlock32Enabled()) {
-      static const std::vector<uint32_t> hiddenPerm = Kernels::mlpHiddenPermutation();
-      f.w1Ptx = &model_.fp8MatrixPermuted(preTensor, preLayout.expand, 32, preLayout.hidden, 32, hiddenPerm, "mlp");
-      f.w2Ptx = &model_.fp8Matrix(preTensor, preLayout.contractWeights, preLayout.hidden, 32, true, preLayout.hidden);   // tile-major [4][32][32]
-    }
     f.wqkv = &model_.fp8Matrix(preTensor, preLayout.qkv, 32, 96);
     f.wproj = &model_.fp8Matrix(preTensor, preLayout.projection, 32, 32);
+    if (Kernels::ptxBlock32Enabled()) {
+      static const std::vector<uint32_t> hiddenPerm = Kernels::mlpHiddenPermutation();
+      static const std::vector<uint32_t> perm32 = Kernels::mlpHiddenPermutation(32);
+      static const std::vector<uint32_t> qkvPerm = [] {
+        std::vector<uint32_t> p(96);
+        for (uint32_t i = 0; i < 64; ++i) p[i] = i;
+        auto p32 = Kernels::mlpHiddenPermutation(32);
+        for (uint32_t i = 0; i < 32; ++i) p[64 + i] = 64 + p32[i];
+        return p;
+      }();
+      uint32_t paddedPerm = 0;
+      f.wf16Ptx = &model_.f16MatrixPermuted(preTensor, preLayout.inputAdapter, 16, 32, paddedPerm, nullptr, &perm32, "b32");
+      f.w1Ptx = &model_.fp8MatrixPermuted(preTensor, preLayout.expand, 32, preLayout.hidden, 32, hiddenPerm, "mlp");
+      f.w2Ptx = &model_.fp8MatrixPermuted(preTensor, preLayout.contractWeights, preLayout.hidden, 32, preLayout.hidden, perm32, "b32");
+      f.wqkvPtx = &model_.fp8MatrixPermuted(preTensor, preLayout.qkv, 32, 96, 32, qkvPerm, "b32");
+      f.wprojPtx = &model_.fp8MatrixPermuted(preTensor, preLayout.projection, 32, 32, 32, perm32, "b32");
+    }
     f.prior = &model_.relativeBias(preTensor, preLayout.relative, 1);
     f.tensor = &preTensor;
     f.ffnScaleByteOffset = preLayout.ffnCosSkip;
@@ -945,24 +1004,28 @@ void Graph::recordNetwork(VkCommandBuffer commands, const Activation& inputFeatu
     const uint32_t rows = stage.level.width * stage.level.height;
     const uint32_t nextRows = stage.next.width * stage.next.height;
     std::string label = "encoder " + std::to_string(stage.channels);
+    const bool fuseStagePool = options_.fusedBlocks && !options_.captureIntermediates && fusePool && Kernels::ptxGemmEnabled();
     Activation* st = stageInput;
     Activation* sc = allocate(label + " state", rows, stage.channels, Format::E4);
-    Activation* raw = allocate(label + " raw transition", rows, stage.channels, Format::F16);
+    Activation* raw = fuseStagePool ? nullptr : allocate(label + " raw transition", rows, stage.channels, Format::F16);
+    Activation* pooled = allocate(label + " downsample", nextRows, stage.channels, Format::E4);
     Temporaries temps = createTemporaries(label, rows, stage.channels);
     const bool deferProj = temps.ffnQuantized2 != nullptr;   // PTX FFN with the projection of the previous block fused
     for (int block = stage.first; block <= stage.last; ++block) {
+      const bool last = block == stage.last;
       encodeFusedBlock(commands, temps, *st, sc, block, stage.channels, stage.level.width, stage.level.height,
                        takeWindowPhase(stage.levelIndex), fusedLayout(stage.channels), model_.tensor(block), nullptr,
-                       block == stage.last ? raw : nullptr, nullptr, 0, deferProj && block != stage.last,
-                       block == stage.first, block == stage.last);
+                       (last && !fuseStagePool) ? raw : nullptr, (last && fuseStagePool) ? pooled : nullptr,
+                       (last && fuseStagePool) ? stage.next.width : 0u, deferProj && !last,
+                       block == stage.first, last, 0u, false, (last && fuseStagePool) ? stage.next.height : 0u);
       std::swap(st, sc);
       if (!hasPendingProjection_) capture(commands, "block-" + std::to_string(block), *st);
     }
     skips[s] = st;
     kernels_.setStageLabel("transition " + std::to_string(stage.last));
-    Activation* pooled = allocate(label + " downsample", nextRows, stage.channels, Format::E4);
-    kernels_.downsample2x(commands, *raw, *pooled, stage.level.width, stage.level.height, stage.next.width,
-                          stage.next.height);
+    if (!fuseStagePool)
+      kernels_.downsample2x(commands, *raw, *pooled, stage.level.width, stage.level.height, stage.next.width,
+                            stage.next.height);
     capture(commands, "pooled-" + std::to_string(stage.last) + "-" + std::to_string(stage.last + 1), *pooled);
     Activation* next = allocate(label + " next stage", nextRows, stage.channels * 2, Format::E4);
     GemmFp8Args t;
@@ -981,22 +1044,27 @@ void Graph::recordNetwork(VkCommandBuffer commands, const Activation& inputFeatu
   // ---- Encoder 512 (split blocks) and the pooled ViT input.
   const uint32_t rows4 = d4.width * d4.height;
   {
+    const bool fuseSplitPool = options_.fusedBlocks && !options_.captureIntermediates && fusePool && Kernels::ptxGemmEnabled();
     Activation* st = stageInput;
     Activation* sc = allocate("encoder 512 state", rows4, 512, Format::E4);
-    Activation* raw = allocate("encoder 512 raw transition", rows4, 512, Format::F16);
+    Activation* raw = fuseSplitPool ? nullptr : allocate("encoder 512 raw transition", rows4, 512, Format::F16);
+    const uint32_t tokens = g.vitTokens();
+    Activation* pooled = allocate("encoder 512 pooled", tokens, 512, Format::E4);
     SplitTemporaries temps = createSplitTemporaries("encoder 512", rows4);
     const NetworkLayout::Range enc512 = layout_.encoder512;
     for (int block = enc512.first; block <= enc512.last; ++block) {
+      const bool last = block == enc512.last;
       encodeSplitBlock(commands, temps, *st, sc, block, d4.width, d4.height, takeWindowPhase(4),
-                       block == enc512.last ? raw : nullptr, block == enc512.first, block == enc512.last);
+                       (last && !fuseSplitPool) ? raw : nullptr, block == enc512.first, last,
+                       (last && fuseSplitPool) ? pooled : nullptr, (last && fuseSplitPool) ? d5.width : 0u,
+                       (last && fuseSplitPool) ? d5.height : 0u);
       std::swap(st, sc);
       capture(commands, "block-" + std::to_string(block), *st);
     }
     Activation* skip512 = st;
     kernels_.setStageLabel("transition " + std::to_string(enc512.last) + "-" + std::to_string(layout_.vit.first));
-    const uint32_t tokens = g.vitTokens();
-    Activation* pooled = allocate("encoder 512 pooled", tokens, 512, Format::E4);
-    kernels_.downsample2x(commands, *raw, *pooled, d4.width, d4.height, d5.width, d5.height);
+    if (!fuseSplitPool)
+      kernels_.downsample2x(commands, *raw, *pooled, d4.width, d4.height, d5.width, d5.height);
     Activation* vitState = allocate("ViT state", tokens, 1024, Format::E4);
     GemmFp8Args t;
     t.input = pooled; t.rows = tokens; t.K = 512; t.N = 1024;
@@ -1078,13 +1146,23 @@ void Graph::recordNetwork(VkCommandBuffer commands, const Activation& inputFeatu
         f.inputScaleByteOffset = layout.transitionScale;
         f.w1 = &model_.fp8Matrix(tensor, layout.expand, 32, layout.hidden);
         f.w2 = &model_.fp8Matrix(tensor, layout.contractWeights, layout.hidden, 32, true, 0, false);
-        if (Kernels::ptxBlock32Enabled()) {
-          static const std::vector<uint32_t> hiddenPerm = Kernels::mlpHiddenPermutation();
-          f.w1Ptx = &model_.fp8MatrixPermuted(tensor, layout.expand, 32, layout.hidden, 32, hiddenPerm, "mlp");
-          f.w2Ptx = &model_.fp8Matrix(tensor, layout.contractWeights, layout.hidden, 32, true, layout.hidden);   // tile-major [4][32][32]
-        }
         f.wqkv = &model_.fp8Matrix(tensor, layout.qkv, 32, 96);
         f.wproj = &model_.fp8Matrix(tensor, layout.projection, 32, 32);
+        if (Kernels::ptxBlock32Enabled()) {
+          static const std::vector<uint32_t> hiddenPerm = Kernels::mlpHiddenPermutation();
+          static const std::vector<uint32_t> perm32 = Kernels::mlpHiddenPermutation(32);
+          static const std::vector<uint32_t> qkvPerm = [] {
+            std::vector<uint32_t> p(96);
+            for (uint32_t i = 0; i < 64; ++i) p[i] = i;
+            auto p32 = Kernels::mlpHiddenPermutation(32);
+            for (uint32_t i = 0; i < 32; ++i) p[64 + i] = 64 + p32[i];
+            return p;
+          }();
+          f.w1Ptx = &model_.fp8MatrixPermuted(tensor, layout.expand, 32, layout.hidden, 32, hiddenPerm, "mlp");
+          f.w2Ptx = &model_.fp8MatrixPermuted(tensor, layout.contractWeights, layout.hidden, 32, layout.hidden, perm32, "b32");
+          f.wqkvPtx = &model_.fp8MatrixPermuted(tensor, layout.qkv, 32, 96, 32, qkvPerm, "b32");
+          f.wprojPtx = &model_.fp8MatrixPermuted(tensor, layout.projection, 32, 32, 32, perm32, "b32");
+        }
         f.prior = &model_.relativeBias(tensor, layout.relative, 1);
         f.tensor = &tensor;
         f.ffnScaleByteOffset = layout.ffnCosSkip;
@@ -1129,13 +1207,25 @@ void Graph::recordNetwork(VkCommandBuffer commands, const Activation& inputFeatu
       f.inputScaleByteOffset = layout.inputScale; f.adapterScaleByteOffset = layout.adapterScale;
       f.w1 = &model_.fp8Matrix(tensor, layout.expand, 32, layout.hidden);
       f.w2 = &model_.fp8Matrix(tensor, layout.contractWeights, layout.hidden, 32, true, 0, false);
-      if (Kernels::ptxBlock32Enabled()) {
-        static const std::vector<uint32_t> hiddenPerm = Kernels::mlpHiddenPermutation();
-        f.w1Ptx = &model_.fp8MatrixPermuted(tensor, layout.expand, 32, layout.hidden, 32, hiddenPerm, "mlp");
-        f.w2Ptx = &model_.fp8Matrix(tensor, layout.contractWeights, layout.hidden, 32, true, layout.hidden);   // tile-major [4][32][32]
-      }
       f.wqkv = &model_.fp8Matrix(tensor, layout.qkv, 32, 96);
       f.wproj = &model_.fp8Matrix(tensor, layout.projection, 32, 32);
+      if (Kernels::ptxBlock32Enabled()) {
+        static const std::vector<uint32_t> hiddenPerm = Kernels::mlpHiddenPermutation();
+        static const std::vector<uint32_t> perm32 = Kernels::mlpHiddenPermutation(32);
+        static const std::vector<uint32_t> qkvPerm = [] {
+          std::vector<uint32_t> p(96);
+          for (uint32_t i = 0; i < 64; ++i) p[i] = i;
+          auto p32 = Kernels::mlpHiddenPermutation(32);
+          for (uint32_t i = 0; i < 32; ++i) p[64 + i] = 64 + p32[i];
+          return p;
+        }();
+        uint32_t paddedPerm = 0;
+        f.wf16Ptx = &model_.f16MatrixPermuted(tensor, layout.postWeights, 32, 4, paddedPerm, &perm32, nullptr, "b32");
+        f.w1Ptx = &model_.fp8MatrixPermuted(tensor, layout.expand, 32, layout.hidden, 32, hiddenPerm, "mlp");
+        f.w2Ptx = &model_.fp8MatrixPermuted(tensor, layout.contractWeights, layout.hidden, 32, layout.hidden, perm32, "b32");
+        f.wqkvPtx = &model_.fp8MatrixPermuted(tensor, layout.qkv, 32, 96, 32, qkvPerm, "b32");
+        f.wprojPtx = &model_.fp8MatrixPermuted(tensor, layout.projection, 32, 32, 32, perm32, "b32");
+      }
       f.prior = &model_.relativeBias(tensor, layout.relative, 1);
       f.tensor = &tensor;
       f.ffnScaleByteOffset = layout.ffnCosSkip;

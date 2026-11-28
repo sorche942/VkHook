@@ -239,6 +239,68 @@ void Kernels::gemmFp8(VkCommandBuffer commands, const GemmFp8Args& a) {
   // PTX GEMM (scripts/ptx/gemm2_e4m3.py): the expert-stage shapes (single batch, N % 64 == 0, no partition,
   // residual seeded from an E4 tensor with a scale, E4 / f16 / dual outputs, optional SiLU).
   const bool ptxGemm = ptxGemmEnabled();
+  // Fused projection GEMM + residual + E4 + 2x2 box-pool E4 downsample (gemm_pool_e4m3.py).
+  if (a.pooledOutput) {
+    check(ptxGemm && a.batches == 1 && !a.broadcastInput && !a.silu && a.quantize && a.residual && a.scaleResidual &&
+              a.residual->format == Format::E4 && a.K == a.N && a.N == a.Nmatrix && a.inputColumnBase == 0 &&
+              a.weightColumnOffset == 0 && a.outputColumnOffset == 0 && !a.chainWaitBands && !a.chainSignal && !a.chained &&
+              a.pooledOutput->format == Format::E4 && a.pooledOutput->channels == a.N && a.poolInWidth && a.poolInHeight &&
+              a.poolOutWidth && a.poolOutHeight,
+          "fused GEMM+pool contract");
+    const uint32_t bn = (a.N >= 128 && a.N % 128 == 0) ? 128u : 64u;
+    const std::string entry = "gemm_pool_e4m3_K" + std::to_string(a.K) + "_n" + std::to_string(bn);
+    PtxKernel& kernel = ptxKernel(entry + ".ptx", entry);
+    VkDeviceAddress pA = context_.deviceAddress(a.input->buffer), pW = context_.deviceAddress(*a.weights);
+    VkDeviceAddress pRes = context_.deviceAddress(a.residual->buffer), pAux = context_.deviceAddress(a.auxTensor->raw);
+    VkDeviceAddress pOut = context_.deviceAddress(a.output->buffer), pPooled = context_.deviceAddress(a.pooledOutput->buffer);
+    uint32_t iw = a.poolInWidth, ih = a.poolInHeight, ow = a.poolOutWidth, oh = a.poolOutHeight;
+    uint32_t Nmatrix = a.Nmatrix, auxHalf = a.auxByteOffset / 2;
+    VkDeviceAddress pWaitRows = a.chainWaitRows, pError = chainStatusAddress();
+    uint32_t waitExpected = a.chainWaitExpected, waitShiftY = a.chainWaitShiftY;
+    const void* params[] = {&pA, &pW, &pRes, &pAux, &pOut, &pPooled, &iw, &ih, &ow, &oh, &Nmatrix, &auxHalf,
+                            &pWaitRows, &waitExpected, &waitShiftY, &pError};
+    dispatchLabel_ = "gemm_pool_ptx " + std::to_string(a.rows) + "x" + std::to_string(a.K) + "->" + std::to_string(a.N);
+    noteChain(pWaitRows, 0, 0);
+    cudaLaunchTracked(commands, kernel.function, a.N / bn, (iw + 7) / 8, (ih + 7) / 8,
+                      kernel.threads ? kernel.threads : 128, kernel.dynamicShared, params, 16, false);
+    return;
+  }
+  // High-throughput 32 KB SMEM FP8 GEMM (gemmf_e4m3.py): in-CTA partition accumulation (zero split-K VRAM traffic),
+  // 128x128 (rows >= 1024) or 64x128 (384 <= rows < 1024), single-counter chaining.
+  const bool ptxGemmF = ptxGemmFEnabled();
+  if (ptxGemmF && ptxGemm && a.batches == 1 && !a.broadcastInput && a.N % 128 == 0 &&
+      (!a.residual || (a.scaleResidual && a.residual->format == Format::E4)) && a.K >= 64 && a.rows >= 384 &&
+      (a.chainSingle || (!a.chainWaitRows && !a.chainWaitBands && !a.chainSignal))) {
+    const uint32_t bm = (a.rows >= 1024 && !(a.N == 512 && a.rows <= 2560)) ? 128u : 64u;
+    const uint32_t rowGroups = (a.rows + bm - 1) / bm, colGroups = a.N / 128;
+    const uint32_t partSteps = (a.partition && a.K > a.partition) ? (a.partition / 32) : 0;
+    const uint32_t fflags = (a.residual ? 1u : 0u) | (a.silu ? 2u : 0u) | ((a.quantize || a.dualOutput) ? 4u : 0u) | (a.quantize ? 0u : 8u);
+    const std::string entry = "gemmf_e4m3_K" + std::to_string(a.K) + "_f" + std::to_string(fflags) +
+                              "_p" + std::to_string(partSteps) + "_m" + std::to_string(bm);
+    std::ifstream probe(ptxDirectory_ + "/" + entry + ".ptx");
+    if (probe.good() && rowGroups <= 65535) {
+      PtxKernel& kernel = ptxKernel(entry + ".ptx", entry);
+      VkDeviceAddress pA = context_.deviceAddress(a.input->buffer), pW = context_.deviceAddress(*a.weights);
+      VkDeviceAddress pRes = a.residual ? context_.deviceAddress(a.residual->buffer) : pA;
+      VkDeviceAddress pAux = a.auxTensor ? context_.deviceAddress(a.auxTensor->raw) : pA;
+      VkDeviceAddress pOut = a.quantize ? context_.deviceAddress(a.output->buffer) : a.dualOutput ? context_.deviceAddress(a.dualOutput->buffer) : pA;
+      VkDeviceAddress pOut16 = a.quantize ? pA : context_.deviceAddress(a.output->buffer);
+      VkDeviceAddress pWait = a.chainWaitRows, pSignal = a.chainSignal;
+      uint32_t rows = a.rows, inputStride = a.input->channels, inputColumnBase = a.inputColumnBase, Nmatrix = a.Nmatrix,
+               weightColumnOffset = a.weightColumnOffset, outputStride = a.output->channels, outputColumnOffset = a.outputColumnOffset,
+               auxHalfOffset = a.auxByteOffset / 2, waitExpected = a.chainWaitExpected;
+      VkDeviceAddress pError = chainStatusAddress();
+      const void* params[] = {&pA, &pW, &pRes, &pAux, &pOut, &pOut16, &rows, &inputStride, &inputColumnBase, &Nmatrix,
+                              &weightColumnOffset, &outputStride, &outputColumnOffset, &auxHalfOffset, &pWait, &waitExpected, &pSignal, &pError};
+      check(kernel.dynamicShared, "gemmf PTX without a dynamic_shared size");
+      dispatchLabel_ = "gemmf_ptx " + std::to_string(a.rows) + "x" + std::to_string(a.K) + "->" + std::to_string(a.N) + " f" +
+                       std::to_string(fflags) + (partSteps ? " p" + std::to_string(partSteps * 32) : "");
+      noteChain(pWait, 0, pSignal);
+      cudaLaunchTracked(commands, kernel.function, colGroups, rowGroups, 1, kernel.threads ? kernel.threads : 128,
+                        kernel.dynamicShared, params, 18, a.chained);
+      return;
+    }
+  }
   // ViT PTX GEMM (gemmv_e4m3.py: 192 x 128 tiles of eight 48 x 64 warps, one chain per workgroup = the whole K or
   // one partition per split-K workgroup, the reduce folded into the last-arriving workgroup, counter chaining).
   const bool ptxGemmV = ptxGemmVEnabled();
@@ -342,33 +404,37 @@ void Kernels::gemmFp8(VkCommandBuffer commands, const GemmFp8Args& a) {
       return;
     }
   }
-  if (ptxGemm && a.batches == 1 && !a.broadcastInput && a.partition == 0 && a.N % 64 == 0 && splits == 1 &&
+  if (ptxGemm && a.batches == 1 && !a.broadcastInput && a.partition == 0 && a.N % 32 == 0 && splits == 1 &&
       (!a.residual || (a.scaleResidual && a.residual->format == Format::E4)) &&
       (a.rows + 63) / 64 <= 65535) {
+    const uint32_t bn = (a.N % 64 == 0) ? 64u : 32u;
     uint32_t pflags = (a.residual ? 1u : 0u) | (a.silu ? 2u : 0u) | ((a.quantize || a.dualOutput) ? 4u : 0u) | (a.quantize ? 0u : 8u);
-    const std::string entry = "gemm2_e4m3_K" + std::to_string(a.K) + "_f" + std::to_string(pflags);
-    PtxKernel& kernel = ptxKernel(entry + ".ptx", entry);
-    VkDeviceAddress pA = context_.deviceAddress(a.input->buffer), pW = context_.deviceAddress(*a.weights);
-    VkDeviceAddress pRes = a.residual ? context_.deviceAddress(a.residual->buffer) : pA;
-    VkDeviceAddress pAux = a.auxTensor ? context_.deviceAddress(a.auxTensor->raw) : pA;
-    VkDeviceAddress pOut = a.quantize ? context_.deviceAddress(a.output->buffer) : a.dualOutput ? context_.deviceAddress(a.dualOutput->buffer) : pA;
-    VkDeviceAddress pOut16 = a.quantize ? pA : context_.deviceAddress(a.output->buffer);
-    uint32_t rows = a.rows, inputStride = a.input->channels, inputColumnBase = a.inputColumnBase, Nmatrix = a.Nmatrix,
-             weightColumnOffset = a.weightColumnOffset, outputStride = a.output->channels, outputColumnOffset = a.outputColumnOffset,
-             auxHalfOffset = a.auxByteOffset / 2;
-    VkDeviceAddress pWaitRows = a.chainWaitRows, pSignal = a.chainSignal, pWaitBands = a.chainWaitBands;
-    uint32_t waitExpected = a.chainWaitExpected, waitShiftY = a.chainWaitShiftY, width = a.chainWidth, waitMul = a.chainWaitMul, waitGroupRows = a.chainWaitGroupRows;
-    if ((pWaitRows || pSignal || pWaitBands) && !width)
-      throw std::runtime_error("PTX GEMM chaining needs the token row width (" + stageLabel_ + ": " + std::to_string(a.rows) + "x" +
-                               std::to_string(a.K) + "->" + std::to_string(a.N) + ")");
-    VkDeviceAddress pError = chainStatusAddress();
-    const void* params[] = {&pA, &pW, &pRes, &pAux, &pOut, &pOut16, &rows, &inputStride, &inputColumnBase, &Nmatrix,
-                            &weightColumnOffset, &outputStride, &outputColumnOffset, &auxHalfOffset,
-                            &pWaitRows, &waitExpected, &waitShiftY, &pSignal, &width, &pWaitBands, &waitMul, &waitGroupRows, &pError};
-    dispatchLabel_ = "gemm_ptx " + std::to_string(a.rows) + "x" + std::to_string(a.K) + "->" + std::to_string(a.N) + " f" + std::to_string(pflags);
-    noteChain(pWaitRows, pWaitBands, pSignal);
-    cudaLaunchTracked(commands, kernel.function, a.N / 64, (a.rows + 63) / 64, 1, kernel.threads ? kernel.threads : 128, 0, params, 23, a.chained);
-    return;
+    const std::string entry = "gemm2_e4m3_K" + std::to_string(a.K) + "_f" + std::to_string(pflags) + (bn == 32u ? "_n32" : "");
+    if (bn == 64u || std::ifstream(ptxDirectory_ + "/" + entry + ".ptx").good()) {
+      PtxKernel& kernel = ptxKernel(entry + ".ptx", entry);
+      VkDeviceAddress pA = context_.deviceAddress(a.input->buffer), pW = context_.deviceAddress(*a.weights);
+      VkDeviceAddress pRes = a.residual ? context_.deviceAddress(a.residual->buffer) : pA;
+      VkDeviceAddress pAux = a.auxTensor ? context_.deviceAddress(a.auxTensor->raw) : pA;
+      VkDeviceAddress pOut = a.quantize ? context_.deviceAddress(a.output->buffer) : a.dualOutput ? context_.deviceAddress(a.dualOutput->buffer) : pA;
+      VkDeviceAddress pOut16 = a.quantize ? pA : context_.deviceAddress(a.output->buffer);
+      uint32_t rows = a.rows, inputStride = a.input->channels, inputColumnBase = a.inputColumnBase, Nmatrix = a.Nmatrix,
+               weightColumnOffset = a.weightColumnOffset, outputStride = a.output->channels, outputColumnOffset = a.outputColumnOffset,
+               auxHalfOffset = a.auxByteOffset / 2;
+      VkDeviceAddress pWaitRows = a.chainWaitRows, pSignal = a.chainSignal, pWaitBands = a.chainWaitBands;
+      uint32_t waitExpected = a.chainWaitExpected, waitShiftY = a.chainWaitShiftY, width = a.chainWidth, waitMul = a.chainWaitMul, waitGroupRows = a.chainWaitGroupRows;
+      if ((pWaitRows || pSignal || pWaitBands) && !width)
+        throw std::runtime_error("PTX GEMM chaining needs the token row width (" + stageLabel_ + ": " + std::to_string(a.rows) + "x" +
+                                 std::to_string(a.K) + "->" + std::to_string(a.N) + ")");
+      VkDeviceAddress pError = chainStatusAddress();
+      const void* params[] = {&pA, &pW, &pRes, &pAux, &pOut, &pOut16, &rows, &inputStride, &inputColumnBase, &Nmatrix,
+                              &weightColumnOffset, &outputStride, &outputColumnOffset, &auxHalfOffset,
+                              &pWaitRows, &waitExpected, &waitShiftY, &pSignal, &width, &pWaitBands, &waitMul, &waitGroupRows, &pError};
+      dispatchLabel_ = "gemm_ptx " + std::to_string(a.rows) + "x" + std::to_string(a.K) + "->" + std::to_string(a.N) + " f" + std::to_string(pflags);
+      noteChain(pWaitRows, pWaitBands, pSignal);
+      cudaLaunchTracked(commands, kernel.function, a.N / bn, (a.rows + 63) / 64, 1, kernel.threads ? kernel.threads : 128,
+                        kernel.dynamicShared, params, 23, a.chained);
+      return;
+    }
   }
   if (a.chainWaitRows || a.chainWaitBands || a.chainSignal || a.chained)
     throw std::runtime_error("chained GEMM has no PTX route (" + stageLabel_ + ": " + std::to_string(a.rows) + "x" + std::to_string(a.K) +
@@ -525,6 +591,20 @@ void Kernels::downsample2x(VkCommandBuffer commands, const Activation& input, Ac
                            uint32_t inHeight, uint32_t outWidth, uint32_t outHeight) {
   check(input.format == Format::F16 && output.format == Format::E4, "downsample formats");
   check(input.rows == inWidth * inHeight && output.rows == outWidth * outHeight, "downsample geometry");
+  const uint32_t ch = output.channels;
+  if (ptxGemmEnabled() && ch >= 16 && (ch & (ch - 1)) == 0 &&
+      std::ifstream(ptxDirectory_ + "/downsample2x_e4m3.ptx").good()) {
+    PtxKernel& kernel = ptxKernel("downsample2x_e4m3.ptx", "downsample2x_e4m3");
+    VkDeviceAddress pIn = context_.deviceAddress(input.buffer), pOut = context_.deviceAddress(output.buffer);
+    uint32_t channels = ch, iw = inWidth, ih = inHeight, ow = outWidth, oh = outHeight;
+    uint32_t cShift = 0;
+    for (uint32_t v = ch / 16; v > 1; v >>= 1) ++cShift;
+    const void* params[] = {&pIn, &pOut, &channels, &iw, &ih, &ow, &oh, &cShift};
+    const uint32_t rowChunks = outWidth * (ch / 16);
+    dispatchLabel_ = "downsample2x_ptx";
+    cudaLaunchTracked(commands, kernel.function, (rowChunks + 127) / 128, outHeight, 1, 128, 0, params, 8);
+    return;
+  }
   uint32_t count = output.rows * output.channels;
   vk::SpecConstants constants;
   constants.add(0, 2);
@@ -567,6 +647,22 @@ void Kernels::upsampleResidual(VkCommandBuffer commands, const Activation& proje
         "upsample residual formats");
   check(!rawOutput || rawOutput->format == Format::F16, "upsample residual raw output");
   check(projection.rows == inWidth * inHeight && output.rows == outWidth * outHeight, "upsample residual geometry");
+  const uint32_t ch = output.channels;
+  if (ptxGemmEnabled() && ch >= 16 && (ch & (ch - 1)) == 0 && outWidth <= 2 * inWidth && outHeight <= 2 * inHeight &&
+      std::ifstream(ptxDirectory_ + "/upsample_residual_e4m3.ptx").good()) {
+    PtxKernel& kernel = ptxKernel("upsample_residual_e4m3.ptx", "upsample_residual_e4m3");
+    VkDeviceAddress pProj = context_.deviceAddress(projection.buffer), pSkip = context_.deviceAddress(skip.buffer);
+    VkDeviceAddress pAux = context_.deviceAddress(tensor.raw), pOut8 = context_.deviceAddress(output.buffer);
+    VkDeviceAddress pOut16 = rawOutput ? context_.deviceAddress(rawOutput->buffer) : pOut8;
+    uint32_t channels = ch, iw = inWidth, ih = inHeight, ow = outWidth, oh = outHeight;
+    uint32_t auxHalf = scaleByteOffset / 2, dual = rawOutput ? 1u : 0u, cShift = 0;
+    for (uint32_t v = ch / 16; v > 1; v >>= 1) ++cShift;
+    const void* params[] = {&pProj, &pSkip, &pAux, &pOut8, &pOut16, &channels, &iw, &ih, &ow, &oh, &auxHalf, &dual, &cShift};
+    const uint32_t rowChunks = inWidth * (ch / 16);
+    dispatchLabel_ = "upsampleResidual_ptx";
+    cudaLaunchTracked(commands, kernel.function, (rowChunks + 127) / 128, inHeight, 1, 128, 0, params, 13);
+    return;
+  }
   uint32_t count = output.rows * output.channels;
   vk::SpecConstants constants;
   constants.add(0, 4);
@@ -583,12 +679,18 @@ void Kernels::upsampleResidual(VkCommandBuffer commands, const Activation& proje
   dispatchLinear(commands, pipeline("ops", constants), bindings, &push, sizeof(push), count / 8);
 }
 
+bool Kernels::ptxGemmFEnabled() {
+  static const bool enabled = getenv("DLSS5VK_PTX_GEMMF") ? atoi(getenv("DLSS5VK_PTX_GEMMF")) != 0 : true;
+  return enabled && ptxGemmEnabled();
+}
+
 bool Kernels::ptxGemmVEnabled() {
   static const bool enabled = getenv("DLSS5VK_PTX_GEMMV") ? atoi(getenv("DLSS5VK_PTX_GEMMV")) != 0 : true;
   return enabled && ptxGemmEnabled();   // DLSS5VK_PTX_GEMM=0 turns off every PTX GEMM route
 }
 
 uint32_t Kernels::vitGemmTileRows(uint32_t rows) {
+  if (ptxGemmFEnabled() && rows >= 384) return rows >= 1024 ? 128u : 64u;
   // 192-row tiles (8 warps, one per SM) for the ViT's single row group; 96-row tiles (4 warps, two per SM) for the
   // few-row-group shapes (split-512: 672 rows -> 7 x 4 workgroups, 12% faster than gemm2's 64 x 64 tiles).
   return rows <= 192 ? 192u : 96u;
@@ -620,11 +722,14 @@ void Kernels::fusedBlock32Ptx(VkCommandBuffer commands, const FusedBlock32Args& 
   VkDeviceAddress pLow = a.lowRes ? context_.deviceAddress(a.lowRes->buffer)
                        : a.lowProjection ? context_.deviceAddress(a.lowProjection->buffer) : pState;
   VkDeviceAddress pW1 = context_.deviceAddress(*a.w1Ptx), pW2 = context_.deviceAddress(*a.w2Ptx),
-                  pWqkv = context_.deviceAddress(*a.wqkv), pWproj = context_.deviceAddress(*a.wproj),
+                  pWqkv = context_.deviceAddress(*(a.wqkvPtx ? a.wqkvPtx : a.wqkv)),
+                  pWproj = context_.deviceAddress(*(a.wprojPtx ? a.wprojPtx : a.wproj)),
                   pAux = context_.deviceAddress(a.tensor->raw), pPrior = context_.deviceAddress(*a.prior);
   VkDeviceAddress pOutE4 = a.outE4 ? context_.deviceAddress(a.outE4->buffer) : pState;
   VkDeviceAddress pOut2 = a.pooled ? context_.deviceAddress(a.pooled->buffer) : a.head ? context_.deviceAddress(a.head->buffer) : pState;
-  VkDeviceAddress pWf16 = a.features ? context_.deviceAddress(*a.adapterWeights) : a.head ? context_.deviceAddress(*a.headWeights) : pState;
+  VkDeviceAddress pWf16 = a.wf16Ptx ? context_.deviceAddress(*a.wf16Ptx)
+                        : a.features ? context_.deviceAddress(*a.adapterWeights)
+                        : a.head ? context_.deviceAddress(*a.headWeights) : pState;
   uint32_t width = a.width, height = a.height, shiftX = a.shiftX, shiftY = a.shiftY, auxFfnHalf = a.ffnScaleByteOffset / 2,
            auxAttnHalf = a.attnScaleByteOffset / 2, scaleWord = a.attentionScaleByteOffset / 4, auxInputHalf = a.inputScaleByteOffset / 2,
            auxAdapterHalf = a.adapterScaleByteOffset / 2, lowWidth = a.pooled ? a.pooledWidth : a.lowWidth;
@@ -639,7 +744,8 @@ void Kernels::fusedBlock32Ptx(VkCommandBuffer commands, const FusedBlock32Args& 
   uint32_t groups = std::min(windows, 8 * context_.smCount());
   dispatchLabel_ = "block32_ptx " + std::to_string(windows) + "w f" + std::to_string(flags);
   noteChain(pWait, 0, pSignal);
-  cudaLaunchTracked(commands, kernel.function, groups, 1, 1, 128, 0, params, 29, a.chained);
+  cudaLaunchTracked(commands, kernel.function, groups, 1, 1, kernel.threads ? kernel.threads : 128, kernel.dynamicShared,
+                    params, 29, a.chained);
 }
 
 bool Kernels::fusedBlock32IsPtx(const FusedBlock32Args& a) {
@@ -732,18 +838,25 @@ void Kernels::mlpPtx(VkCommandBuffer commands, const MlpArgs& a) {
   check(a.broadcastInput || a.inputColumnBase + a.batches * a.K <= a.input->channels, "PTX MLP input columns");
   check(a.input->channels % 16 == 0 && a.inputColumnBase % 16 == 0 && a.outputColumnOffset % 16 == 0, "PTX MLP alignment");
   check(a.output->allocRows >= alignRows(a.rows) && a.input->allocRows >= alignRows(a.rows), "PTX MLP rows");
-  check(a.broadcastInput && a.hidden == 128 && a.nout == 32, "PTX MLP: the expert variant (broadcast input, 128 -> 32) only");
-  const std::string entry = "mlp_e4m3_K" + std::to_string(a.K);
+  check((a.broadcastInput && a.hidden == 128 && a.nout == 32) || (!a.broadcastInput && a.hidden == 256 && a.nout == 64),
+        "PTX MLP: unsupported shape");
+  const bool m2 = !a.broadcastInput && a.hidden == 256 && a.nout == 64;
+  const std::string entry = "mlp_e4m3_K" + std::to_string(a.K) +
+                            (m2 ? "_M2" : "") +
+                            (a.hidden == 128 && a.nout == 32 ? "" : "_H" + std::to_string(a.hidden) + "_N" + std::to_string(a.nout)) +
+                            (a.broadcastInput ? "" : "_nb");
   PtxKernel& kernel = ptxKernel(entry + ".ptx", entry);
   VkDeviceAddress aAddr = context_.deviceAddress(a.input->buffer), w1Addr = context_.deviceAddress(*a.w1),
                   w2Addr = context_.deviceAddress(*a.w2), dAddr = context_.deviceAddress(a.output->buffer);
   uint32_t rows = a.rows, inputStride = a.input->channels, inputColumnBase = a.inputColumnBase,
            outputStride = a.output->channels, outputColumnOffset = a.outputColumnOffset;
   const void* params[] = {&aAddr, &w1Addr, &w2Addr, &dAddr, &rows, &inputStride, &inputColumnBase, &outputStride, &outputColumnOffset};
-  uint32_t rowGroups = (a.rows + 63) / 64;
+  const uint32_t bm = m2 ? 128u : 64u;
+  uint32_t rowGroups = (a.rows + bm - 1) / bm;
   dispatchLabel_ = "mlp_ptx " + std::to_string(a.rows) + "x" + std::to_string(a.K) + "->" + std::to_string(a.hidden) + "->" +
                    std::to_string(a.nout) + " x" + std::to_string(a.batches);
-  cudaLaunchTracked(commands, kernel.function, a.batches, rowGroups, 1, 128, 0, params, 9);
+  cudaLaunchTracked(commands, kernel.function, a.batches, rowGroups, 1, kernel.threads ? kernel.threads : 128,
+                    kernel.dynamicShared, params, 9);
 }
 
 void Kernels::gemmMlp(VkCommandBuffer commands, const MlpArgs& a) {
@@ -781,8 +894,8 @@ bool Kernels::ptxFfnEnabled() {
   return enabled;
 }
 
-uint32_t Kernels::ffnRowTiles(uint32_t channels) {
-  return channels == 256 ? 3u : 4u;   // warps = E * rowTiles (<= 32); C=256: 24 warps at .maxnreg 80 keep one workgroup per SM
+uint32_t Kernels::ffnRowTiles(uint32_t) {
+  return 4u;   // MT=2: 64 rows/CTA for all widths (C=64: 4 warps, C=128: 8 warps, C=256: 16 warps at .maxnreg 128)
 }
 
 void Kernels::expertFfnPtx(VkCommandBuffer commands, const ExpertFfnArgs& a, const Chain& chain) {
@@ -819,7 +932,8 @@ void Kernels::expertFfnPtx(VkCommandBuffer commands, const ExpertFfnArgs& a, con
   dispatchLabel_ = "ffn_ptx " + std::to_string(a.rows) + "x" + std::to_string(a.channels) + " e" + std::to_string(E) + " r" +
                    std::to_string(rowTiles) + (proj ? " +proj" : "");
   noteChain(pWaitRows, pWaitBands, pSignal);
-  cudaLaunchTracked(commands, kernel.function, groups, 1, 1, 32 * E * rowTiles, sharedBytes, params, 24, chain.chained);
+  cudaLaunchTracked(commands, kernel.function, groups, 1, 1, kernel.threads ? kernel.threads : 32 * E * rowTiles,
+                    kernel.dynamicShared ? kernel.dynamicShared : sharedBytes, params, 24, chain.chained);
 }
 
 void Kernels::qkvAttention(VkCommandBuffer commands, const Activation& input, const vk::Buffer& weights, uint32_t Nmatrix,
@@ -838,7 +952,7 @@ void Kernels::qkvAttention(VkCommandBuffer commands, const Activation& input, co
     VkDeviceAddress pState = context_.deviceAddress(input.buffer), pW = context_.deviceAddress(weights),
                     pPrior = context_.deviceAddress(prior), pAux = context_.deviceAddress(tensor.raw),
                     pOut = context_.deviceAddress(attended.buffer);
-    const uint32_t qkvGroups = 12 * context_.smCount();   // persistent, each walking (window, head) items
+    const uint32_t qkvGroups = 4 * context_.smCount();   // persistent 2-win/CTA: 3-4 CTAs/SM resident, zero reloads
     uint32_t w = width, h = height, sx = shiftX, sy = shiftY, wxs = windowsX, scaleWord = scaleByteOffset / 4, wc = windows,
              items = heads * windows;
     VkDeviceAddress pWait = chain.waitBands, pSignal = chain.signal;
@@ -850,7 +964,8 @@ void Kernels::qkvAttention(VkCommandBuffer commands, const Activation& input, co
     noteChain(pWait, 0, pSignal);
     // A multiple of the head count: every workgroup keeps one head, so its prior rows and (K <= 128) weights load once.
     const uint32_t qkvGrid = std::min(items, qkvGroups) / heads * heads;
-    cudaLaunchTracked(commands, kernel.function, qkvGrid, 1, 1, 128, 0, params, 18, chain.chained);
+    cudaLaunchTracked(commands, kernel.function, qkvGrid, 1, 1, kernel.threads ? kernel.threads : 128,
+                      kernel.dynamicShared, params, 18, chain.chained);
     return;
   }
   check(!chain.waitBands && !chain.waitRows && !chain.signal && !chain.chained,
@@ -921,6 +1036,37 @@ bool Kernels::globalAttentionStreamPtx(uint32_t paddedTokens) const {
   return available;
 }
 
+bool Kernels::vitQkvNormalizePtxAvailable() const {
+  if (!ptxGlobalAttentionEnabled() || !ptxGemmEnabled()) return false;
+  static const bool disabled = getenv("DLSS5VK_PTX_VIT_QKV_FUSE") && atoi(getenv("DLSS5VK_PTX_VIT_QKV_FUSE")) == 0;
+  if (disabled) return false;
+  static const bool available = std::ifstream(ptxDirectory_ + "/vit_qkv_norm_e4m3_K1024_p16.ptx").good();
+  return available;
+}
+
+void Kernels::vitQkvNormalizePtx(VkCommandBuffer commands, const Activation& input, const vk::Buffer& weights,
+                                 const Tensor& tensor, uint32_t scaleByteOffset, Activation& normalized, uint32_t tokens,
+                                 uint32_t paddedTokens, uint32_t heads, const Chain* chain) {
+  check(input.format == Format::E4 && input.channels == 1024 && normalized.format == Format::E4 &&
+            (VkDeviceSize)normalized.allocRows * normalized.channels >= (VkDeviceSize)3 * heads * paddedTokens * 32,
+        "vit qkv normalize (PTX) formats");
+  check(paddedTokens % 64 == 0 && paddedTokens >= tokens && scaleByteOffset % 4 == 0, "vit qkv normalize (PTX) tokens");
+  const std::string entry = "vit_qkv_norm_e4m3_K1024_p16";
+  PtxKernel& kernel = ptxKernel(entry + ".ptx", entry);
+  VkDeviceAddress pA = context_.deviceAddress(input.buffer), pW = context_.deviceAddress(weights);
+  VkDeviceAddress pAux = context_.deviceAddress(tensor.raw), pOut = context_.deviceAddress(normalized.buffer);
+  VkDeviceAddress pWait = chain ? chain->waitRows : 0, pSignal = chain ? chain->signal : 0;
+  uint32_t tok = tokens, pad = paddedTokens, h = heads, scaleWord = scaleByteOffset / 4;
+  uint32_t waitExpected = chain ? chain->waitExpected : 0;
+  VkDeviceAddress pError = chainStatusAddress();
+  const void* params[] = {&pA, &pW, &pAux, &pOut, &tok, &pad, &h, &scaleWord, &pWait, &waitExpected, &pSignal, &pError};
+  check(kernel.dynamicShared, "vit qkv normalize PTX without dynamic_shared");
+  dispatchLabel_ = "vit_qkv_norm_ptx " + std::to_string(tokens) + "t x" + std::to_string(heads);
+  noteChain(pWait, 0, pSignal);
+  cudaLaunchTracked(commands, kernel.function, heads, (paddedTokens + 127) / 128, 1, kernel.threads ? kernel.threads : 128,
+                    kernel.dynamicShared, params, 12, chain && chain->chained);
+}
+
 void Kernels::globalNormalizePtx(VkCommandBuffer commands, const Activation& qkv, const Tensor& tensor, uint32_t scaleByteOffset,
                                  Activation& normalized, uint32_t tokens, uint32_t paddedTokens, uint32_t heads, const Chain* chain) {
   check(qkv.format == Format::F16 && qkv.channels == heads * 96 && normalized.format == Format::E4 &&
@@ -952,7 +1098,7 @@ void Kernels::globalAttentionStream(VkCommandBuffer commands, const Activation& 
   const void* params[] = {&pNorm, &pOut, &tok, &pad, &h, &pWait, &waitExpected, &pSignal, &pError};
   dispatchLabel_ = "global_attention_stream_ptx " + std::to_string(tokens) + "t x" + std::to_string(heads);
   noteChain(pWait, 0, pSignal);
-  cudaLaunchTracked(commands, kernel.function, heads, paddedTokens / 64, 1, 128, 0, params, 9, chain && chain->chained);
+  cudaLaunchTracked(commands, kernel.function, heads, (paddedTokens + 127) / 128, 1, 128, 0, params, 9, chain && chain->chained);
 }
 
 void Kernels::globalAttention(VkCommandBuffer commands, const Activation& qkv, const Tensor& tensor, uint32_t scaleByteOffset,

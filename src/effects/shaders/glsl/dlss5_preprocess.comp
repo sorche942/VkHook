@@ -3,7 +3,7 @@
 #include "dlss5_features.glsl"
 #include "dlss5_common.glsl"
 // Noise sequence from OpenDLSS-NR (MIT).
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = 32, local_size_y = 4) in;
 layout(std430, binding = 0) readonly buffer Source { uint pixels[]; };
 layout(std430, binding = 2) readonly buffer Reprojection {
     uint accepted, candidates, pad1, pad2;
@@ -42,7 +42,9 @@ uint mirror(uint x, uint size) {
 void main() {
     uvec2 id = gl_GlobalInvocationID.xy;
     if (id.x >= p.fullWidth || id.y >= p.fullHeight) return;
-    uint pixel = mirror(id.y, p.height) * p.width + mirror(id.x, p.width);
+    uint mx = id.x < p.width ? id.x : mirror(id.x, p.width);
+    uint my = id.y < p.height ? id.y : mirror(id.y, p.height);
+    uint pixel = my * p.width + mx;
     vec4 rgba = unpackUnorm4x8(pixels[pixel]);
     if (p.bgra != 0u) rgba = rgba.bgra;
     vec3 centred = dlss5Centred(rgba.rgb);
